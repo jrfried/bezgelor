@@ -107,8 +107,8 @@ pk() { run_fn "$(new_home)" "$1" "" -- "pkg_list $2 '$3'"; }
 assert_eq "arch intel packages" "lib32-glibc lib32-mesa lib32-vulkan-icd-loader vulkan-icd-loader lib32-vulkan-intel vulkan-intel" "$(pk arch arch intel)"
 assert_has "arch amd packages" "lib32-vulkan-radeon" "$(pk arch arch amd)"
 assert_has "arch nvidia packages" "lib32-nvidia-utils" "$(pk arch arch nvidia)"
-assert_eq "debian packages" "libc6:i386 libvulkan1:i386 mesa-vulkan-drivers:i386" "$(pk debian debian intel)"
-assert_eq "fedora packages" "glibc.i686 vulkan-loader.i686 mesa-vulkan-drivers.i686" "$(pk fedora fedora amd)"
+assert_eq "debian packages" "libc6:i386 libvulkan1 libvulkan1:i386 mesa-vulkan-drivers mesa-vulkan-drivers:i386" "$(pk debian debian intel)"
+assert_eq "fedora packages" "glibc.i686 vulkan-loader vulkan-loader.i686 mesa-vulkan-drivers mesa-vulkan-drivers.i686" "$(pk fedora fedora amd)"
 assert_has "suse intel packages" "libvulkan_intel-32bit" "$(pk opensuse suse intel)"
 assert_eq "unknown family has no packages" "" "$(pk alpine unknown intel)"
 
@@ -141,11 +141,11 @@ arch_out=$(dry arch intel)
 assert_has "arch: pacman command" "sudo pacman -S --needed --noconfirm lib32-glibc lib32-mesa lib32-vulkan-icd-loader vulkan-icd-loader lib32-vulkan-intel vulkan-intel" "$arch_out"
 debian_out=$(dry ubuntu intel)
 assert_has "ubuntu: add the architecture" "sudo dpkg --add-architecture i386" "$debian_out"
-assert_has "ubuntu: apt command" "sudo apt-get install -y libc6:i386 libvulkan1:i386 mesa-vulkan-drivers:i386" "$debian_out"
+assert_has "ubuntu: apt command" "sudo apt-get install -y libc6:i386 libvulkan1 libvulkan1:i386 mesa-vulkan-drivers mesa-vulkan-drivers:i386" "$debian_out"
 fedora_out=$(run_fn "$(new_home)" fedora amd -- "find_umu() { return 1; }; cmd_install --dry-run --server play.example --client-dir '$CLIENT'" 2>&1)
-assert_has "fedora: dnf command" "sudo dnf install -y glibc.i686 vulkan-loader.i686 mesa-vulkan-drivers.i686 umu-launcher" "$fedora_out"
+assert_has "fedora: dnf command" "sudo dnf install -y glibc.i686 vulkan-loader vulkan-loader.i686 mesa-vulkan-drivers mesa-vulkan-drivers.i686 umu-launcher" "$fedora_out"
 suse_out=$(dry opensuse intel)
-assert_has "suse: zypper command" "sudo zypper --non-interactive install glibc-32bit libvulkan1-32bit libvulkan_intel-32bit" "$suse_out"
+assert_has "suse: zypper command" "sudo zypper --non-interactive install glibc-32bit libvulkan1 libvulkan1-32bit libvulkan_intel libvulkan_intel-32bit" "$suse_out"
 unknown_out=$(dry alpine intel)
 assert_has "unknown: prints what to install" "This distribution is not handled automatically" "$unknown_out"
 steam_out=$(dry steamos intel)
@@ -306,6 +306,220 @@ assert_eq "cut scripts create no files" "" "$(find "$H" -mindepth 1 | head -n 1)
 head -n $((total / 2)) "$BAKED" >"$WORK/cut-half2.sh"
 if run_fn "$H" arch "" -- "is_installer_script '$WORK/cut-half2.sh'" >/dev/null 2>&1; then bad "a half script passes is_installer_script"; else ok; fi
 if run_fn "$H" arch "" -- "is_installer_script '$BAKED'" >/dev/null 2>&1; then ok; else bad "the complete script fails is_installer_script"; fi
+
+# ---- the starter's command line ------------------------------------------------------------------
+# WildStar64.exe opens the old patcher unless the FIRST word of its command line is /auth (or -auth).
+H=$(new_home)
+run_fn "$H" arch "" -- "write_starter '$WORK/start.exe' \"\$(client_cmdline play.example)\"" >/dev/null
+starter_str() { python3 -I -c 'import sys; d=open(sys.argv[1],"rb").read()[0x200:]; o=int(sys.argv[2],16); print(d[o:o+0x800].decode("utf-16le").split("\0")[0])' "$WORK/start.exe" "$1"; }
+assert_eq "starter: /auth is the first word" \
+  "/auth play.example /authNc play.example /lang en /patcher play.example /SettingsKey WildStar /realmDataCenterId 9" "$(starter_str 400)"
+assert_eq "starter: starts the client in Client64" 'C:\Program Files (x86)\NCSOFT\WildStar\Client64' "$(starter_str D00)"
+
+# ---- Patch/*.index times -------------------------------------------------------------------------
+# A small pack file like Patch/Patch.index, listing two files with size, SHA-1 and last-write time.
+PC=$WORK/PatchClient
+mkdir -p "$PC/Patch"
+want_ns=$(python3 -I - "$PC/Patch" <<'EOF'
+import datetime, hashlib, os, struct, sys
+d = sys.argv[1]
+files = {"A.index": b"alpha" * 100, "B.index": b"bravo" * 50}
+when = datetime.datetime(2018, 9, 17, 23, 1, 45, 142225)
+ft = (when - datetime.datetime(1601, 1, 1)) // datetime.timedelta(microseconds=1) * 10 + 8
+names, entries, off = b"", b"", 0
+for n, data in files.items():
+    entries += struct.pack("<IIQQQ", off, 1, ft, len(data), len(data)) + hashlib.sha1(data).digest() + b"\0" * 4
+    names += n.encode() + b"\0"
+    off += len(n) + 1
+    open(os.path.join(d, n), "wb").write(data)
+dirblk = struct.pack("<II", 0, len(files)) + entries + names
+aidx = b"XDIA" + struct.pack("<III", 1, 16042, 1)
+body = bytearray(0x240)
+body[:4] = b"KCAP"
+aidx_off = len(body); body += aidx
+dir_off = len(body); body += dirblk
+table_off = len(body)
+for o, n in ((0, 0), (dir_off, len(dirblk)), (aidx_off, len(aidx))):
+    body += struct.pack("<QQ", o, n)
+struct.pack_into("<QQQQ", body, 0x208, len(body), 0, table_off, 3)
+struct.pack_into("<Q", body, 0x228, 2)
+open(os.path.join(d, "Patch.index"), "wb").write(body)
+print((ft - 116444736000000000) * 100)
+EOF
+)
+touch -d '2018-09-18 08:01:44 UTC' "$PC/Patch/A.index" "$PC/Patch/B.index"
+printf 'BRAVO%.0s' $(seq 50) >"$PC/Patch/B.index" # same size, different content
+touch -d '2018-09-18 08:01:44 UTC' "$PC/Patch/B.index"
+mtime_ns() { python3 -I -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+b_before=$(mtime_ns "$PC/Patch/B.index")
+if out=$(run_fn "$(new_home)" arch "" -- "fix_patch_times '$PC' check" 2>&1); then
+  bad "patch times: check passes with wrong times"
+else
+  ok
+fi
+assert_has "patch times: check names the file" "time      A.index" "$out"
+out=$(run_fn "$(new_home)" arch "" -- "fix_patch_times '$PC' fix" 2>&1 || true)
+assert_has "patch times: fix sets the time back" "A.index: set back to the listed time" "$out"
+assert_eq "patch times: the exact listed time (100 ns)" "$want_ns" "$(mtime_ns "$PC/Patch/A.index")"
+assert_has "patch times: a different file is reported" "B.index: checksum differs" "$out"
+assert_eq "patch times: a different file is not touched" "$b_before" "$(mtime_ns "$PC/Patch/B.index")"
+printf 'bravo%.0s' $(seq 50) >"$PC/Patch/B.index"
+if out=$(run_fn "$(new_home)" arch "" -- "fix_patch_times '$PC' fix && fix_patch_times '$PC' check" 2>&1); then
+  ok
+else
+  bad "patch times: check passes after fixing" "$out"
+fi
+
+# ---- Patch/*.index: a small drift is tolerated; an absent listed file is not a mismatch -----------
+# The client appears to allow up to a 2 s difference, and Patch.index lists every language's files,
+# which a client only has some of (an English client has no deDE.index, say).
+PT=$WORK/PatchTolerance
+mkdir -p "$PT/Patch"
+python3 -I - "$PT/Patch" <<'EOF'
+import datetime, hashlib, os, struct, sys
+d = sys.argv[1]
+files = {"Present.index": b"present" * 20, "OtherLang.index": b"other" * 20}
+when = datetime.datetime(2018, 9, 17, 23, 1, 45, 0)
+ft = (when - datetime.datetime(1601, 1, 1)) // datetime.timedelta(microseconds=1) * 10
+names, entries, off = b"", b"", 0
+for n, data in files.items():
+    entries += struct.pack("<IIQQQ", off, 1, ft, len(data), len(data)) + hashlib.sha1(data).digest() + b"\0" * 4
+    names += n.encode() + b"\0"
+    off += len(n) + 1
+    if n == "Present.index":
+        open(os.path.join(d, n), "wb").write(data)  # OtherLang.index is never written
+dirblk = struct.pack("<II", 0, len(files)) + entries + names
+aidx = b"XDIA" + struct.pack("<III", 1, 16042, 1)
+body = bytearray(0x240)
+body[:4] = b"KCAP"
+aidx_off = len(body); body += aidx
+dir_off = len(body); body += dirblk
+table_off = len(body)
+for o, n in ((0, 0), (dir_off, len(dirblk)), (aidx_off, len(aidx))):
+    body += struct.pack("<QQ", o, n)
+struct.pack_into("<QQQQ", body, 0x208, len(body), 0, table_off, 3)
+struct.pack_into("<Q", body, 0x228, 2)
+open(os.path.join(d, "Patch.index"), "wb").write(body)
+EOF
+touch -d '2018-09-17 23:01:46 UTC' "$PT/Patch/Present.index"  # 1 s off: within tolerance
+out=$(run_fn "$(new_home)" arch "" -- "fix_patch_times '$PT' check" 2>&1)
+if [[ $? -eq 0 ]]; then ok; else bad "patch times: a 1 s drift still passes" "$out"; fi
+assert_lacks "patch times: a 1 s drift is not reported as wrong" "Present.index: off by" "$out"
+assert_has "patch times: an absent listed file is reported" "missing   OtherLang.index" "$out"
+assert_has "patch times: an absent listed file counts as missing, not wrong" "RESULT missing=1 wrong=0 fixed=0" "$out"
+touch -d '2018-09-17 20:00:00 UTC' "$PT/Patch/Present.index"  # hours off: outside tolerance
+out=$(run_fn "$(new_home)" arch "" -- "fix_patch_times '$PT' check" 2>&1 || true)
+assert_has "patch times: a multi-hour drift is still reported" "Present.index: off by" "$out"
+
+# ---- Patch/*.index: a name with a path, or a symlink, is reported and never touched ----------------
+PS=$WORK/PatchSkip
+mkdir -p "$PS/Patch/sub"
+: >"$PS/Patch/sub/Nested.index"
+ln -s /etc/hostname "$PS/Patch/Link.index"
+link_before=$(readlink "$PS/Patch/Link.index")
+python3 -I - "$PS/Patch" <<'EOF'
+import datetime, hashlib, os, struct, sys
+d = sys.argv[1]
+entries_list = [("sub/Nested.index", b"x"), ("Link.index", b"y"), ("Readme.txt", b"z")]
+when = datetime.datetime(2018, 9, 17, 23, 1, 45, 0)
+ft = (when - datetime.datetime(1601, 1, 1)) // datetime.timedelta(microseconds=1) * 10
+names, entries, off = b"", b"", 0
+for n, data in entries_list:
+    entries += struct.pack("<IIQQQ", off, 1, ft, len(data), len(data)) + hashlib.sha1(data).digest() + b"\0" * 4
+    names += n.encode() + b"\0"
+    off += len(n) + 1
+dirblk = struct.pack("<II", 0, len(entries_list)) + entries + names
+aidx = b"XDIA" + struct.pack("<III", 1, 16042, 1)
+body = bytearray(0x240)
+body[:4] = b"KCAP"
+aidx_off = len(body); body += aidx
+dir_off = len(body); body += dirblk
+table_off = len(body)
+for o, n in ((0, 0), (dir_off, len(dirblk)), (aidx_off, len(aidx))):
+    body += struct.pack("<QQ", o, n)
+struct.pack_into("<QQQQ", body, 0x208, len(body), 0, table_off, 3)
+struct.pack_into("<Q", body, 0x228, 2)
+open(os.path.join(d, "Patch.index"), "wb").write(body)
+EOF
+out=$(run_fn "$(new_home)" arch "" -- "fix_patch_times '$PS' fix" 2>&1 || true)
+assert_has "patch times: a name with a path is skipped" "skip      sub/Nested.index: not a plain" "$out"
+assert_has "patch times: a non-.index name is skipped" "skip      Readme.txt: not a plain" "$out"
+assert_has "patch times: a symlink is skipped" "skip      Link.index: is a symlink" "$out"
+assert_eq "patch times: the symlink target is unchanged" "$link_before" "$(readlink "$PS/Patch/Link.index")"
+
+# ---- the install step: a correct Patch index, or one missing a language file, is not a "Problem" --
+# Regression check for the pipefail/grep interaction (fix_patch_times prints only RESULT when every
+# time is already right, which must not read as a failure) and for absent language files.
+install_client() { # DIR: a client folder whose Patch.index matches what is on disk, for cmd_install.
+  mkdir -p "$1/Client64" "$1/Patch"
+  : >"$1/Client64/WildStar64.exe"
+  : >"$1/Patch/ClientData.archive"
+}
+IC1=$WORK/InstallClientOK
+install_client "$IC1"
+python3 -I - "$IC1/Patch" <<'EOF'
+import datetime, hashlib, os, struct, sys
+d = sys.argv[1]
+data = b"x" * 37
+when = datetime.datetime(2018, 9, 17, 23, 1, 45, 142225)
+ft = (when - datetime.datetime(1601, 1, 1)) // datetime.timedelta(microseconds=1) * 10 + 8
+entries = struct.pack("<IIQQQ", 0, 1, ft, len(data), len(data)) + hashlib.sha1(data).digest() + b"\0" * 4
+dirblk = struct.pack("<II", 0, 1) + entries + b"Present.index\0"
+aidx = b"XDIA" + struct.pack("<III", 1, 16042, 1)
+body = bytearray(0x240)
+body[:4] = b"KCAP"
+aidx_off = len(body); body += aidx
+dir_off = len(body); body += dirblk
+table_off = len(body)
+for o, n in ((0, 0), (dir_off, len(dirblk)), (aidx_off, len(aidx))):
+    body += struct.pack("<QQ", o, n)
+struct.pack_into("<QQQQ", body, 0x208, len(body), 0, table_off, 3)
+struct.pack_into("<Q", body, 0x228, 2)
+open(os.path.join(d, "Patch.index"), "wb").write(body)
+want_ns = (ft - 116444736000000000) * 100
+open(os.path.join(d, "Present.index"), "wb").write(data)
+os.utime(os.path.join(d, "Present.index"), ns=(want_ns, want_ns))
+EOF
+out=$(run_fn "$(new_home)" arch "" -- \
+  "cmd_install --yes --no-packages --no-warmup --server test.example --client-dir '$IC1'" 2>&1 || true)
+assert_lacks "install: an already-correct Patch index raises no Problem" "Problem:" "$out"
+assert_has "install: the Patch index step still tells the player" "Setting file times in Patch/" "$out"
+assert_has "install: doctor confirms the Patch index times" "Patch index times" "$out"
+
+IC2=$WORK/InstallClientLang
+install_client "$IC2"
+python3 -I - "$IC2/Patch" <<'EOF'
+import datetime, hashlib, os, struct, sys
+d = sys.argv[1]
+files = {"Present.index": b"x" * 37, "deDE.index": b"y" * 12}  # deDE.index: an absent language file
+when = datetime.datetime(2018, 9, 17, 23, 1, 45, 142225)
+ft = (when - datetime.datetime(1601, 1, 1)) // datetime.timedelta(microseconds=1) * 10 + 8
+names, entries, off = b"", b"", 0
+for n, data in files.items():
+    entries += struct.pack("<IIQQQ", off, 1, ft, len(data), len(data)) + hashlib.sha1(data).digest() + b"\0" * 4
+    names += n.encode() + b"\0"
+    off += len(n) + 1
+    if n == "Present.index":
+        open(os.path.join(d, n), "wb").write(data)
+dirblk = struct.pack("<II", 0, len(files)) + entries + names
+aidx = b"XDIA" + struct.pack("<III", 1, 16042, 1)
+body = bytearray(0x240)
+body[:4] = b"KCAP"
+aidx_off = len(body); body += aidx
+dir_off = len(body); body += dirblk
+table_off = len(body)
+for o, n in ((0, 0), (dir_off, len(dirblk)), (aidx_off, len(aidx))):
+    body += struct.pack("<QQ", o, n)
+struct.pack_into("<QQQQ", body, 0x208, len(body), 0, table_off, 3)
+struct.pack_into("<Q", body, 0x228, 2)
+open(os.path.join(d, "Patch.index"), "wb").write(body)
+want_ns = (ft - 116444736000000000) * 100
+os.utime(os.path.join(d, "Present.index"), ns=(want_ns, want_ns))
+EOF
+out=$(run_fn "$(new_home)" arch "" -- \
+  "cmd_install --yes --no-packages --no-warmup --server test.example --client-dir '$IC2'" 2>&1 || true)
+assert_lacks "install: a missing language file raises no Problem" "Problem:" "$out"
+assert_has "install: doctor still passes with a missing language file" "PASS  Patch index times" "$out"
 
 # ---- the embedded starter program is the one in mkstart.py ----------------------------------------
 if python3 -I "$HERE/../embed_mkstart.py" --check; then ok; else bad "bezgelor-linux.sh embeds a stale mkstart.py: run python3 -I tools/linux/embed_mkstart.py"; fi
